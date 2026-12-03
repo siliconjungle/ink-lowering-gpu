@@ -163,6 +163,7 @@ struct Emitter<'a> {
     lines: String,
     next: usize,
     budget: usize,
+    float_work: usize,
     depth: usize,
     views: Vec<(Expr, Env)>,
     local_lists: BTreeMap<String, (String, usize)>,
@@ -359,6 +360,13 @@ impl Emitter<'_> {
                         .or_else(|| check::hint(b, &Self::types(env), self.p))
                         .unwrap_or(Type::Bool)
                 };
+                // Count statically emitted software-float work, including
+                // comparisons, while preserving the existing literal emission.
+                self.float_work += match &ot {
+                    Type::F32 => 1,
+                    Type::Vector(inner, lanes) if **inner == Type::F32 => *lanes as usize,
+                    _ => 0,
+                };
                 let x = self.scalar(a, env, &ot)?;
                 let x = self.bind(&ot, &x)?;
                 if op == "&&" || op == "||" {
@@ -393,6 +401,9 @@ impl Emitter<'_> {
             Expr::Call(n,a) if ink_core::primitives::primitive(n) => {
                 let first=if ink_core::primitives::bit_count(n){a.first().map(|a|check::infer(a,&Self::types(env),self.p)).transpose()?}else{None};
                 let (params,_)=ink_core::primitives::signature(n,first.as_ref())?;
+                if *t == Type::F32 || params.iter().any(|ty| *ty == Type::F32) {
+                    self.float_work += 1;
+                }
                 let values=a.iter().zip(params).map(|(a,t)|self.scalar(a,env,&t)).collect::<LangResult<Vec<_>>>()?;
                 crate::primitive_emit::expression(n,&values,first.as_ref())
             }
@@ -1376,6 +1387,7 @@ fn shader(f: &Function, p: &Program, declarations: &str) -> LangResult<(String, 
         lines: String::new(),
         next: 0,
         budget: 100000,
+        float_work: 0,
         depth: 0,
         views: vec![],
         local_lists: BTreeMap::new(),
@@ -1446,15 +1458,39 @@ fn heavy_limit(level: u8) -> Option<u32> {
         _ => Some(128),
     }
 }
+/// Structural device-compiler capacity, separate from correctness and
+/// profitability. None preserves the existing fused scalar implementation.
+/// This does not relax the fixed expression, graph-stage or traversal bounds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ComputeLimits {
+    pub max_grouped_scalar_float_ops: Option<usize>,
+}
+impl ComputeLimits {
+    /// A zero grouping budget cannot execute even one floating operation.
+    /// Reject it as configuration instead of silently changing backend eligibility.
+    pub fn validate(self) -> LangResult<()> {
+        if self.max_grouped_scalar_float_ops == Some(0) {
+            return Err("max_grouped_scalar_float_ops must be positive when specified".into());
+        }
+        Ok(())
+    }
+}
+pub fn lower_with_limits(checked: &core::CheckedModule, limits: ComputeLimits) -> LangResult<crate::gpu::Emission> {
+    lower_filtered(checked, None, limits)
+}
+pub fn lower_entry_with_limits(checked: &core::CheckedModule, entry: &str, limits: ComputeLimits) -> LangResult<crate::gpu::Emission> {
+    lower_filtered(checked, Some(entry), limits)
+}
 pub fn lower(checked: &core::CheckedModule) -> LangResult<crate::gpu::Emission> {
-    lower_filtered(checked, None)
+    lower_filtered(checked, None, ComputeLimits::default())
 }
 /// Keep internal typed helpers in the checked program, exposing only the chosen
 /// entry through the packed ABI. Eligibility still examines all executed work.
 pub fn lower_entry(checked: &core::CheckedModule, entry: &str) -> LangResult<crate::gpu::Emission> {
-    lower_filtered(checked, Some(entry))
+    lower_filtered(checked, Some(entry), ComputeLimits::default())
 }
-fn lower_filtered(checked: &core::CheckedModule, entry: Option<&str>) -> LangResult<crate::gpu::Emission> {
+fn lower_filtered(checked: &core::CheckedModule, entry: Option<&str>, limits: ComputeLimits) -> LangResult<crate::gpu::Emission> {
+    limits.validate()?;
     let p = checked.pure_program()?;
     if entry.is_some_and(|name| !p.functions.iter().any(|f| f.name == name)) {
         return Err("unknown packed GPU entry function".into());
@@ -1480,7 +1516,7 @@ fn lower_filtered(checked: &core::CheckedModule, entry: Option<&str>) -> LangRes
             Err(e) => (None, vec![], Some(e)),
         };
         let (graph, graph_reason) = match declarations.as_ref().map_err(Clone::clone)
-            .and_then(|declarations| graph::lower(f, p, i, declarations)) {
+            .and_then(|declarations| graph::lower(f, p, i, declarations, limits)) {
             Ok((descriptor, shaders)) => {
                 files.extend(shaders);
                 (Some(descriptor), None)

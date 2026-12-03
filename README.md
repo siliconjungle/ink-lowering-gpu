@@ -82,3 +82,38 @@ and sorting inside such control retain the existing bounded direct-shader path;
 graph wrapping cannot remove its work limits. These mechanisms enable the authored
 244-parameter source-gradient/Adam resident training consumer in Ink, without
 recognizing networks, optimizers or differentiation-generated helper names.
+## Device compiler capacity
+
+`compute::lower` and `compute::lower_entry` preserve the default fused scalar
+implementation. A target profile can supply an explicit compiler capacity through
+`compute::lower_with_limits` or `compute::lower_entry_with_limits`:
+
+```rust
+let limits = compute::ComputeLimits {
+    max_grouped_scalar_float_ops: Some(64),
+};
+let emitted = compute::lower_entry_with_limits(&checked, entry, limits)?;
+```
+
+The bound counts statically emitted software binary32 work. Larger scalar groups
+retry the existing ordered graph decomposition at eager call and binding
+boundaries. Intermediate values retain their packed raw-bit ABI; operations and
+their order stay unchanged. Lazy arms remain inside their branch. If a supported
+decomposition does not fit, lowering reports the existing CPU fallback rather
+than evaluating an unselected arm. Fixed expression, stage and traversal limits
+are unchanged. Integer groups retain their existing shader bytes.
+
+Capacity is separate from profitability. More stages can avoid device compiler
+failures while increasing dispatch cost. This API does not automatically select
+a limit, prove an arithmetic rewrite, or establish a profitable device plan.
+Target-profile integration and whole-application performance acceptance are
+separate gates.
+
+
+The generic `gpu::lower_with_limits` entry point carries the same target-owned
+`compute::ComputeLimits` into packed lowering; ordinary `gpu::lower` and compute
+entry points keep the default fused output. An explicitly specified budget must
+be positive. This bound applies to grouped scalar software-float work, rather
+than dynamic iteration counts or every kind of GPU stage. Runtime/distribution
+controls can propagate it into complete-module device closures. No source-name,
+shader hash, platform name or measurement grants rewrite authority.

@@ -264,9 +264,14 @@ pub struct Emission {
     pub shaders: BTreeMap<String, String>,
 }
 pub fn lower(checked: &core::CheckedModule) -> LangResult<Emission> {
+    lower_with_limits(checked, crate::compute::ComputeLimits::default())
+}
+/// Literal target compiler capacity; no automatic placement or rewrite policy.
+pub fn lower_with_limits(checked: &core::CheckedModule, limits: crate::compute::ComputeLimits) -> LangResult<Emission> {
+    limits.validate()?;
     let p = checked.pure_program()?;
     if crate::compute::needed(p) {
-        return crate::compute::lower(checked);
+        return crate::compute::lower_with_limits(checked, limits);
     }
     let mut files = Vec::new();
     let mut functions = Vec::new();

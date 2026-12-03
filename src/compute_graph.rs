@@ -16,6 +16,7 @@ struct Graph<'a> {
     remaining: usize,
     depth: usize,
     alias: usize,
+    float_work_limit: Option<usize>,
 }
 
 pub(super) fn load_list(t: &Type, buf: &str, index: &str, p: &Program) -> LangResult<String> {
@@ -404,6 +405,7 @@ impl Graph<'_> {
             lines: String::new(),
             next: 0,
             budget: 100000,
+        float_work: 0,
             depth: 0,
             views: vec![],
             local_lists: BTreeMap::new(),
@@ -578,6 +580,7 @@ impl Graph<'_> {
             lines: String::new(),
             next: 0,
             budget: 100000,
+        float_work: 0,
             depth: 0,
             views: vec![],
             local_lists: BTreeMap::new(),
@@ -758,6 +761,12 @@ impl Graph<'_> {
             }
             "scalar" => {
                 let v = em.scalar(expression.ok_or("scalar expression missing")?, &local, ty)?;
+                // Large exact binary32 helpers can overwhelm a device compiler
+                // after inlining. Retry the existing ordered graph walk at
+                // eager call/let boundaries; never pull work out of lazy arms.
+                if self.float_work_limit.is_some_and(|limit| em.float_work > limit) {
+                    return Err(format!("grouped scalar software-float work exceeds {} operations; ordered staging required", self.float_work_limit.unwrap()));
+                }
                 let v = em.bind(ty, &v)?;
                 em.line(store(ty, &v, "0u", &mut 0, self.p)?);
             }
@@ -785,8 +794,8 @@ impl Graph<'_> {
             "filter"=>format!("if(gid.x!=0u){{return;}}var used=0u;for(var i=0u;i<{};i++){{\n{}\n}}output[0]=used;",len.unwrap(),em.lines),
             "concat"=>{let second=load_list(et,&format!("a{}",slots[1]),"i",self.p)?;format!("if(gid.x!=0u){{return;}}let n={};output[0]=n+a{}[0];for(var i=0u;i<n;i++){{{}}}for(var i=0u;i<a{}[0];i++){{{}}}",len.unwrap(),slots[1],em.lines,slots[1],store(et,&second,&format!("1u+(n+i)*{}u",lanes(et,self.p,true)?),&mut 0,self.p)?)},
             "sum"|"scan"=>format!("if(gid.x!=0u){{return;}}var acc:{}={};{}for(var i=0u;i<{};i++){{\n{}\n}}{}",wg(et)?,if *et==Type::F32{"0u"}else if *et==Type::U64{"InkU64(0u,0u)"}else if *et==Type::I32{"0i"}else{"0u"},if op=="scan"{format!("output[0]={};",len.as_ref().unwrap())}else{String::new()},len.unwrap(),em.lines,if op=="sum"{store(ty,"acc","0u",&mut 0,self.p)?}else{String::new()}),
-            "foldl"=>{let mut start=Emitter{p:self.p,lines:String::new(),next:10000,budget:100000,depth:0,views:vec![],local_lists:BTreeMap::new(),private:Default::default(),buffers:BTreeMap::new()};let init=start.scalar(initial.ok_or("fold initial missing")?,&bindings,ty)?;format!("if(gid.x!=0u){{return;}}{}var acc:{}={init};for(var i=0u;i<{};i++){{\n{}\n}}{}",start.lines,wg(ty)?,len.unwrap(),em.lines,store(ty,"acc","0u",&mut 0,self.p)?)},
-            "foldr"=>{let mut start=Emitter{p:self.p,lines:String::new(),next:10000,budget:100000,depth:0,views:vec![],local_lists:BTreeMap::new(),private:Default::default(),buffers:BTreeMap::new()};let init=start.scalar(initial.ok_or("fold initial missing")?,&bindings,ty)?;format!("if(gid.x!=0u){{return;}}{}var acc:{}={init};var cursor={};loop{{if(cursor==0u){{break;}}cursor--;let i=cursor;\n{}\n}}{}",start.lines,wg(ty)?,len.unwrap(),em.lines,store(ty,"acc","0u",&mut 0,self.p)?)},
+            "foldl"=>{let mut start=Emitter{p:self.p,lines:String::new(),next:10000,budget:100000,float_work:0,depth:0,views:vec![],local_lists:BTreeMap::new(),private:Default::default(),buffers:BTreeMap::new()};let init=start.scalar(initial.ok_or("fold initial missing")?,&bindings,ty)?;format!("if(gid.x!=0u){{return;}}{}var acc:{}={init};for(var i=0u;i<{};i++){{\n{}\n}}{}",start.lines,wg(ty)?,len.unwrap(),em.lines,store(ty,"acc","0u",&mut 0,self.p)?)},
+            "foldr"=>{let mut start=Emitter{p:self.p,lines:String::new(),next:10000,budget:100000,float_work:0,depth:0,views:vec![],local_lists:BTreeMap::new(),private:Default::default(),buffers:BTreeMap::new()};let init=start.scalar(initial.ok_or("fold initial missing")?,&bindings,ty)?;format!("if(gid.x!=0u){{return;}}{}var acc:{}={init};var cursor={};loop{{if(cursor==0u){{break;}}cursor--;let i=cursor;\n{}\n}}{}",start.lines,wg(ty)?,len.unwrap(),em.lines,store(ty,"acc","0u",&mut 0,self.p)?)},
             "count"=>format!("if(gid.x!=0u){{return;}}output[0]={};output[1]=0u;",len.unwrap()),
             _=>format!("if(gid.x!=0u){{return;}}{}",em.lines)
         }
@@ -819,6 +828,7 @@ pub(super) fn lower(
     p: &Program,
     index: usize,
     declarations: &str,
+    limits: ComputeLimits,
 ) -> LangResult<(Value, BTreeMap<String, String>)> {
     let mut env = GraphEnv::new();
     for (i, (n, t)) in f.params.iter().enumerate() {
@@ -842,6 +852,7 @@ pub(super) fn lower(
         remaining: 10000,
         depth: 0,
         alias: 0,
+        float_work_limit: limits.max_grouped_scalar_float_ops,
     };
     let out = match g.walk(&f.body, &env, Some(&f.result)) {
         Ok(out) => out,
