@@ -5,10 +5,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 [dependencies]
-ink-lowering-rust = { git = "https://github.com/siliconjungle/ink-lowering-rust", rev = "d7495b62f19d67c91708e5e5b5f44b000ccbcf8b" }
-ink-lowering-js = { git = "https://github.com/siliconjungle/ink-lowering-js", rev = "bf0c8a5c031fc147d3a869dbd51de3674effb43b" }
+ink-lowering-rust = { git = "https://github.com/siliconjungle/ink-lowering-rust", rev = "a17955dce4459f622cceea6c50911a4e2685b144" }
+ink-lowering-js = { git = "https://github.com/siliconjungle/ink-lowering-js", rev = "7cde9116c1f79ec0438c57e8a92bb503075ed6c7" }
 ink-abi = { git = "https://github.com/siliconjungle/ink-abi", rev = "fe1d769fa8093dfac563b258329c49ee511d7156" }
-ink-core = { git = "https://github.com/siliconjungle/ink-lang", rev = "8abb26f7439b3f5de671e2f95b202dfa36c2c5fe" }
+ink-core = { git = "https://github.com/siliconjungle/ink-lang", rev = "5e886de4ebd8f8b42c80d7db2c1e4d9c10e756d1" }
 serde_json = "1"
 sha2 = "0.10"
 
