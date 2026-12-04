@@ -22,7 +22,8 @@ device.queue.writeBuffer = (buffer, offset, words) => {
 const graph=(op,result,args,kind,indices)=>({nodes:[{id:0,op,args:args.map(param=>({param})),result,capacity:{kind,args:indices},shader:op,ordered:op!=='map',workgroup_size:op==='map'?64:1}],output:{node:0}});
 const functions=[{graph_required:true,graph:graph('filter',list,[0,1],'same',[0]),result:list},{shader:'direct-map',graph_required:false,graph:graph('map',list,[0],'same',[0]),result:list},{graph_required:true,graph:graph('sum',word,[0],'one',[]),result:word}];
 const packedWidth=t=>t.kind==='list'?packedWidth(t.element):t.kind==='vector'?t.size*packedWidth(t.element):t.kind==='record'?t.fields.reduce((n,f)=>n+packedWidth(f.type),0):1;
-const engine=createDevice({root:new URL('http://mock/'),enabled:true,onLost(){},fail(s){throw Error(s)},numericDestination(t,d){if(t.kind!=='list'||!(d instanceof Uint32Array)||t.element.kind!=='u32')throw Error('dtype');return new Uint32Array(d.buffer,d.byteOffset,d.byteLength/4);},width:packedWidth,unpack(w,t){return t.kind==='list'?[...w]:w[0]},MAX_BYTES:1024*1024});
+const engineOptions={root:new URL('http://mock/'),enabled:true,onLost(){},fail(s){throw Error(s)},numericDestination(t,d){if(t.kind!=='list'||!(d instanceof Uint32Array)||t.element.kind!=='u32')throw Error('dtype');return new Uint32Array(d.buffer,d.byteOffset,d.byteLength/4);},width:packedWidth,unpack(w,t){return t.kind==='list'?[...w]:w[0]},MAX_BYTES:1024*1024};
+const engine=createDevice(engineOptions);
 function plan(input,iterations=1){return {inputs:new Map([['xs',{index:0}]]),feedback:new Map(),constants:[{words:Uint32Array.from(input),type:list,count:input.length},{words:Uint32Array.of(2),type:word,count:1}],steps:[{f:functions[0],args:[{kind:'constant',index:0,count:input.length},{kind:'constant',index:1,count:1}],count:input.length},{f:functions[1],args:[{kind:'step',index:0,count:input.length}],count:input.length},{f:functions[2],args:[{kind:'step',index:1,count:input.length}],count:1}],outputs:['result'],ids:new Map([['result',2]]),iterations,reason:null};}
 const p=plan([1,3,2,4],3);
 assert.deepEqual(engine.preparation(p),{device:false,shaders:[['filter',false],['map',false],['sum',false]]});
@@ -158,3 +159,37 @@ const emptyNamePlan={inputs:new Map([['',{index:0,type:list,count:2}]]),feedback
 await engine.prepare(emptyNamePlan);assert.deepEqual((await engine.run(emptyNamePlan)).values.result,[3,4]);assert.equal(live,0);
 console.log('PASS empty named input feedback retains complete-call bank routing');
 engine.close();
+
+// Explicit profiling follows actual allocation owners, including readback scratch
+// and concurrent residents. Aliased bindings do not invent resource identities.
+assert.equal(engine.allocationTrace(),null);
+assert.throws(()=>createDevice({...engineOptions,profileAllocations:1}),/profileAllocations/);
+peak=0;
+const profiled=createDevice({...engineOptions,profileAllocations:true});
+const profilePlan=plan([1,3,2,4]);await profiled.prepare(profilePlan);
+const residentOne=await profiled.open(profilePlan),residentTwo=await profiled.open(profilePlan);
+await profiled.advance(residentOne,profilePlan,1);
+assert.equal((await profiled.read(residentOne,profilePlan,{outputs:['result']})).values.result,9);
+const beforeClose=profiled.allocationTrace();assert.equal(beforeClose.valid,true);assert.equal(beforeClose.closed,false);
+const untouched=beforeClose.events[0].bytes;beforeClose.events[0].bytes=0;beforeClose.events.length=0;
+assert.equal(profiled.allocationTrace().events[0].bytes,untouched);
+profiled.closeSession(residentOne);profiled.closeSession(residentOne);profiled.closeSession(residentTwo);profiled.close();
+const allocationTrace=profiled.allocationTrace();assert.equal(allocationTrace.valid,true);assert.equal(allocationTrace.closed,true);
+const activeAllocations=new Map(),created=new Set(),owners=new Set();let tracedLive=0,tracedPeak=0,previous=BigInt(allocationTrace.start_ns);
+for(const event of allocationTrace.events){
+ assert.ok(BigInt(event.ns)>=previous);previous=BigInt(event.ns);owners.add(event.owner);
+ assert.deepEqual(Object.keys(event).sort(),['bytes','id','kind','ns','owner','region']);
+ if(event.kind==='allocate'){
+  assert.equal(created.has(event.id),false);created.add(event.id);activeAllocations.set(event.id,event.bytes);tracedLive+=event.bytes;tracedPeak=Math.max(tracedPeak,tracedLive);
+ }else{
+  assert.equal(activeAllocations.get(event.id),event.bytes);tracedLive-=event.bytes;activeAllocations.delete(event.id);
+ }
+}
+assert.equal(owners.size,2);assert.equal(activeAllocations.size,0);assert.equal(tracedLive,0);assert.equal(tracedPeak,peak);assert.ok(BigInt(allocationTrace.end_ns)>=previous);assert.equal(live,0);
+const failedTrace=createDevice({...engineOptions,profileAllocations:true,MAX_BYTES:70});await failedTrace.prepare(over);
+await assert.rejects(failedTrace.run(over),/buffer limits/);failedTrace.close();
+assert.equal(failedTrace.allocationTrace().events.filter(e=>e.kind==='allocate').length,failedTrace.allocationTrace().events.filter(e=>e.kind==='release').length);assert.equal(live,0);
+const overflowTrace=createDevice({...engineOptions,profileAllocations:true});await overflowTrace.prepare(profilePlan);
+for(let i=0;i<60;i++)assert.equal((await overflowTrace.run(profilePlan)).values.result,9);
+overflowTrace.close();assert.equal(overflowTrace.allocationTrace().valid,false);assert.match(overflowTrace.allocationTrace().error,/budget/);assert.ok(overflowTrace.allocationTrace().events.length<=512);assert.equal(live,0);
+console.log('PASS bounded opt-in allocation owners, concurrent lifetimes, scratch, exact logical peaks, detached trace, failure cleanup and overflow without execution failure');

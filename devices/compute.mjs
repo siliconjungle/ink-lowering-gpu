@@ -167,9 +167,40 @@ if(wid.x==0u){if(mode==1u){out[0]=n;}else{out[0]=data[0];}}
 // One device for every pipeline, session and caller-supplied renderer. A
 // session uploads its inputs once, keeps every value resident across calls,
 // and reads back only what is asked for.
-export function createDevice({root, enabled, onLost, fail, width, unpack, numericDestination=null, MAX_BYTES, device: supplied=null, parallelU64Merge=false}) {
+export function createDevice({root, enabled, onLost, fail, width, unpack, numericDestination=null, MAX_BYTES, device: supplied=null, parallelU64Merge=false, profileAllocations=false}) {
   let device=supplied, gpuError=enabled?null:"GPU disabled by host option", lost=false;
   const pipelines=new Map(), residents=new Set();
+  if(typeof profileAllocations!=='boolean')fail('profileAllocations must be a boolean');
+  // Explicit offline acquisition only. No GPU objects or host inputs escape in
+  // the trace, and bounded tracing failure must never alter execution/fallback.
+  const allocationEvents=profileAllocations?[]:null, allocationIds=profileAllocations?new WeakMap():null;
+  let allocationFailure=null,allocationSerial=0,allocationOwners=0,allocationClosed=false,allocationRegion=null;
+  const allocationStamp=()=>{const ns=Math.floor(performance.now()*1e6);if(!Number.isSafeInteger(ns)||ns<0)throw Error('allocation clock outside bounds');return String(ns);};
+  let allocationStart=null;
+  if(profileAllocations)try{allocationStart=allocationStamp();}catch{allocationFailure='allocation clock unavailable';}
+  function allocationEvent(kind,buffer,owner,bytes){
+    if(!allocationEvents||allocationFailure)return;
+    try{
+      if(allocationEvents.length>=512)throw Error('allocation event budget');
+      let id=allocationIds.get(buffer);
+      if(kind==='allocate'){
+        if(allocationSerial>=256)throw Error('allocation resource budget');
+        id='device-'+(++allocationSerial);allocationIds.set(buffer,id);
+      }else if(!id)throw Error('allocation release without owner');
+      const ns=allocationStamp(),previous=allocationEvents.at(-1)?.ns??allocationStart;
+      if(BigInt(ns)<BigInt(previous))throw Error('allocation clock moved backwards');
+      allocationEvents.push({kind,id,owner,bytes,ns,region:allocationRegion});
+    }catch(error){allocationFailure=String(error.message??error);}
+  }
+  function setAllocationRegion(id){if(id!==null&&(typeof id!=='string'||!/^[A-Za-z0-9:_\-.]{1,40}$/.test(id)))fail('allocation region identifier');allocationRegion=id;}
+  function allocationTrace(){
+    if(!allocationEvents)return null;
+    let end=null;try{end=allocationStamp();if(BigInt(end)<BigInt(allocationEvents.at(-1)?.ns??allocationStart))allocationFailure??='allocation clock moved backwards';}catch{allocationFailure??='allocation clock unavailable';}
+    return {schema:1,kind:'ink-device-allocations-v1',valid:allocationFailure===null,error:allocationFailure,
+      start_ns:allocationStart,end_ns:end,closed:allocationClosed,events:allocationEvents.map(event=>({...event})),
+      disclosure:'Explicit logical WebGPU buffer allocations/destructions only, including staging and scratch. Aliased bindings reuse identities. Timestamps use the host monotonic clock; deferred driver reclamation, shader/driver allocations and host heap/RSS are unobserved. Bounded overflow invalidates this trace only.'};
+  }
+
   const watch=d=>d.lost.then(()=>{lost=true;gpuError="GPU device lost";onLost();});
   if(supplied)watch(supplied);
   async function ensureDevice() {
@@ -255,18 +286,19 @@ export function createDevice({root, enabled, onLost, fail, width, unpack, numeri
   // Device state kept across host calls: inputs uploaded once, every step and
   // graph buffer allocated once, and a global iteration counter.
   function allocator(label) {
-    const owned=new Map();let live=0,upload=0,peak=0;
+    const owned=new Map(),owner=profileAllocations?'session-'+(++allocationOwners):null;let live=0,upload=0,peak=0;
     return {
       get live(){return live},get upload(){return upload},get peak(){return peak},
       make(bytes,usage,words) {
         bytes=Math.max(4,bytes);
         if(bytes>device.limits.maxBufferSize||((usage&GPUBufferUsage.STORAGE)&&bytes>device.limits.maxStorageBufferBindingSize)||live+bytes>MAX_BYTES)fail(label);
         const b=device.createBuffer({size:bytes,usage,mappedAtCreation:!!words});owned.set(b,bytes);live+=bytes;peak=Math.max(peak,live);
+        if(profileAllocations)allocationEvent('allocate',b,owner,bytes);
         if(words){new Uint32Array(b.getMappedRange()).set(words);b.unmap();upload+=words.byteLength;}
         return b;
       },
-      drop(b){if(owned.has(b)){live-=owned.get(b);owned.delete(b);b.destroy();}},
-      destroy(){for(const b of owned.keys())b.destroy();owned.clear();live=0;},
+      drop(b){if(owned.has(b)){const bytes=owned.get(b);live-=bytes;owned.delete(b);b.destroy();if(profileAllocations)allocationEvent('release',b,owner,bytes);}},
+      destroy(){for(const [b,bytes]of owned){b.destroy();if(profileAllocations)allocationEvent('release',b,owner,bytes);}owned.clear();live=0;},
     };
   }
   const headed=(c,list)=>{if(!list)return c.words;const w=new Uint32Array(c.words.length+1);w[0]=c.count;w.set(c.words,1);return w;};
@@ -655,7 +687,7 @@ export function createDevice({root, enabled, onLost, fail, width, unpack, numeri
     return {device:ready,shaders:[...new Set(names)].sort().map(name=>[name,ready&&pipelines.has(name)])};
   }
   return {prepare,preparation,run,capture,open,advance,read,write,writeRanges,copyFrom,view,finish,close:closeAll,
-    closeSession:close,handle:()=>device,
+    closeSession:close,handle:()=>device,allocationTrace,setAllocationRegion,
   };
-  function closeAll(){for(const r of [...residents])close(r);if(!supplied)device?.destroy();lost=true;gpuError="engine disposed";pipelines.clear();}
+  function closeAll(){for(const r of [...residents])close(r);allocationClosed=true;if(!supplied)device?.destroy();lost=true;gpuError="engine disposed";pipelines.clear();}
 }
