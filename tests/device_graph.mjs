@@ -193,3 +193,13 @@ const overflowTrace=createDevice({...engineOptions,profileAllocations:true});awa
 for(let i=0;i<60;i++)assert.equal((await overflowTrace.run(profilePlan)).values.result,9);
 overflowTrace.close();assert.equal(overflowTrace.allocationTrace().valid,false);assert.match(overflowTrace.allocationTrace().error,/budget/);assert.ok(overflowTrace.allocationTrace().events.length<=512);assert.equal(live,0);
 console.log('PASS bounded opt-in allocation owners, concurrent lifetimes, scratch, exact logical peaks, detached trace, failure cleanup and overflow without execution failure');
+
+// Even a hostile host clock error cannot turn optional profiling into a source
+// failure. Only plain bounded failure text is retained.
+const savedPerformance=globalThis.performance;let profileTicks=0;
+try{
+ Object.defineProperty(globalThis,'performance',{configurable:true,value:{now(){if(profileTicks++===0)return 0;throw {get message(){throw Error('error getter')}};}}});
+ const brokenClock=createDevice({...engineOptions,profileAllocations:true});await brokenClock.prepare(profilePlan);
+ assert.equal((await brokenClock.run(profilePlan)).values.result,9);brokenClock.close();assert.equal(brokenClock.allocationTrace().valid,false);assert.equal(live,0);
+}finally{Object.defineProperty(globalThis,'performance',{configurable:true,value:savedPerformance});}
+console.log('PASS allocation-observer failures cannot change requested execution');

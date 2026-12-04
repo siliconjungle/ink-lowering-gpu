@@ -190,7 +190,7 @@ export function createDevice({root, enabled, onLost, fail, width, unpack, numeri
       const ns=allocationStamp(),previous=allocationEvents.at(-1)?.ns??allocationStart;
       if(BigInt(ns)<BigInt(previous))throw Error('allocation clock moved backwards');
       allocationEvents.push({kind,id,owner,bytes,ns,region:allocationRegion});
-    }catch(error){allocationFailure=String(error.message??error);}
+    }catch(error){try{allocationFailure=String(error?.message??error);}catch{allocationFailure='allocation observation failed';}}
   }
   function setAllocationRegion(id){if(id!==null&&(typeof id!=='string'||!/^[A-Za-z0-9:_\-.]{1,40}$/.test(id)))fail('allocation region identifier');allocationRegion=id;}
   function allocationTrace(){
