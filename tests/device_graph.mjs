@@ -154,4 +154,7 @@ const vp=vectorPlan([1,2,3,4,5,6]),vq=vectorPlan([0,0,0,0,0,0]);await engine.pre
 assert.equal((await engine.copyFrom(vt,vq,'xs',vs,vp,0)).counters.resident_copy_bytes,28);await engine.advance(vt,vq,1);assert.deepEqual(Array.from(new Uint32Array(engine.view(vt,vq,0).buffer.data)),[2,1,2,3,4,5,6]);engine.closeSession(vs);engine.closeSession(vt);assert.equal(live,0);
 console.log('PASS resident vector stride and identity-input aliases');
 
+const emptyNamePlan={inputs:new Map([['',{index:0,type:list,count:2}]]),feedback:new Map([['',0]]),constants:[{words:Uint32Array.of(0,1),type:list,count:2}],steps:[{f:functions[1],args:[{kind:'constant',index:0,input:'',count:2}],count:2}],outputs:['result'],ids:new Map([['result',0]]),iterations:3,reason:null};
+await engine.prepare(emptyNamePlan);assert.deepEqual((await engine.run(emptyNamePlan)).values.result,[3,4]);assert.equal(live,0);
+console.log('PASS empty named input feedback retains complete-call bank routing');
 engine.close();

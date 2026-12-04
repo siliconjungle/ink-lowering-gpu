@@ -288,7 +288,7 @@ export function createDevice({root, enabled, onLost, fail, width, unpack, numeri
       const bank=phase===2?1:0;
       const entries=s.args.map((a,binding)=>{
         let buffer=a.kind==="step"?banks[bank][a.index]:input[a.index];
-        if(a.input&&phase!==0&&p.feedback.has(a.input))buffer=banks[1-bank][p.feedback.get(a.input)];
+        if(a.input!==undefined&&phase!==0&&p.feedback.has(a.input))buffer=banks[1-bank][p.feedback.get(a.input)];
         return {binding,resource:{buffer}};
       });
       entries.push({binding:s.args.length,resource:{buffer:banks[bank][i]}},{binding:s.args.length+1,resource:{buffer:metadata[i]}});
